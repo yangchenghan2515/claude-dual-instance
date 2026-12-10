@@ -2103,12 +2103,68 @@ class D7Tests(DaemonFixture):
         self.assertEqual(tree_state(self.clones), before)
         self.notify.assert_not_called()
 
-    def test_g14_equal_clone_without_icon_only_sets_icon(self):
-        app = self.clone(self.ORIG, self.ORIG, icon=False)
-        self.assertEqual(self.b.ensure_b_app(self.cs), str(app))
-        self.assertEqual(self.calls, ["osascript"])
-        self.assertTrue(self.b.has_icon(str(app)))
+    def test_g14_equal_clone_without_icon_is_not_modified_but_replaced(self):  # B's updater updated its copy in place
+        old = self.clone(self.ORIG, self.ORIG, icon=False)
+        with patch.object(self.b.time, "time", return_value=1234567.9):
+            got = self.b.ensure_b_app(self.cs)
+        self.assertEqual(got, str(self.clones / f"{self.ORIG}-1234567" / "Claude.app"))
+        self.assertTrue(self.b.has_icon(got))
+        self.assertEqual(self.calls, ["cp", "codesign", "osascript"])
+        self.assertNotIn(str(old), " ".join(map(str, self.command.call_args.args[0])))  # osascript ran on the new copy
+        self.assertEqual(self.folders(), [f"{self.ORIG}-1234567"])  # the iconless copy is removed (not in use)
+        self.notify.assert_not_called()
+
+    def test_g14_equal_clone_without_icon_in_use_is_kept(self):
+        old = self.clone(self.ORIG, self.ORIG, icon=False)
+        self.ps.return_value = ["ARGS", f"{old}/Contents/MacOS/Claude"]  # the updater relaunched it as A
+        with patch.object(self.b.time, "time", return_value=1234567.9):
+            got = self.b.ensure_b_app(self.cs)
+        self.assertEqual(got, str(self.clones / f"{self.ORIG}-1234567" / "Claude.app"))
+        self.assertEqual(self.folders(), [self.ORIG, f"{self.ORIG}-1234567"])
+        self.assertFalse(self.b.has_icon(str(old)))
+
+    def test_g14_copy_updated_in_place_under_old_folder_name(self):  # the folder keeps the old version's name
+        old = self.clone("18.1.0", self.ORIG, icon=False)
+        got = self.b.ensure_b_app(self.cs)
+        self.assertEqual(got, str(self.clones / self.ORIG / "Claude.app"))
+        self.assertEqual(self.calls, ["cp", "codesign", "osascript"])
+        self.assertNotIn(str(old), " ".join(map(str, self.command.call_args.args[0])))
         self.assertEqual(self.folders(), [self.ORIG])
+
+    def test_g14_same_version_prefers_the_copy_with_icon(self):
+        self.clone(self.ORIG, self.ORIG, icon=False)  # "/" sorts after "-": without the key this one would win
+        good = self.clone(f"{self.ORIG}-1234567", self.ORIG)
+        self.assertEqual(self.b.ensure_b_app(self.cs), str(good))
+        self.assertEqual(self.calls, [])
+
+    def test_g14_newer_without_icon_beats_same_version_with_icon(self):  # version first, icon second
+        newer = self.clone("18.20000.0", "18.20000.0", icon=False)
+        self.clone(self.ORIG, self.ORIG)
+        before = tree_state(self.clones)
+        self.assertEqual(self.b.ensure_b_app(self.cs), str(newer))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(tree_state(self.clones), before)
+
+    def test_g14_repeated_failures_leave_at_most_one_partial(self):
+        self.clone(self.ORIG, self.ORIG, icon=False)  # forces the -<timestamp> name, new on every try
+        self.fails = {"osascript"}
+        for ts in (1000.0, 2000.0, 3000.0):
+            with patch.object(self.b.time, "time", return_value=ts):
+                self.assertEqual(self.b.ensure_b_app(self.cs), str(self.orig))
+        self.assertEqual(self.partials(), [f"{self.ORIG}-3000.partial"])
+        self.assertEqual(self.folders(), [self.ORIG, f"{self.ORIG}-3000.partial"])  # nothing else removed
+
+    def test_g14_osascript_stderr_reaches_the_notice(self):
+        def run(argv, **kw):
+            if os.path.basename(argv[0]) == "osascript":
+                raise subprocess.CalledProcessError(7, argv, b"", b"\xff" + b"x" * 400 + "\nsetIcon failed (-2700) \u2717\n".encode())
+            return self.fake_run(argv, **kw)
+        self.command.side_effect = run
+        self.assertEqual(self.b.ensure_b_app(self.cs), str(self.orig))
+        msg = self.notify.call_args.args[0]
+        self.assertIn(self.b.t("icon_failed", code=7, err=""), msg)
+        self.assertTrue(msg.endswith("setIcon failed (-2700) \u2717')"), msg)  # the tail is kept, stripped
+        self.assertNotIn("\ufffd", msg)  # the head past 300 characters is cut
 
     def test_g14_newer_clone_is_not_downgraded(self):
         app = self.clone("18.20000.0", "18.20000.0")
@@ -2116,11 +2172,13 @@ class D7Tests(DaemonFixture):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.folders(), ["18.20000.0"])
 
-    def test_g14_newer_clone_without_icon_only_sets_icon(self):
+    def test_g14_newer_clone_without_icon_is_opened_untouched(self):  # no downgrade, no setIcon on a copy that ran
         app = self.clone("18.20000.0", "18.20000.0", icon=False)
+        before = tree_state(self.clones)
         self.assertEqual(self.b.ensure_b_app(self.cs), str(app))
-        self.assertEqual(self.calls, ["osascript"])
-        self.assertEqual(self.folders(), ["18.20000.0"])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(tree_state(self.clones), before)
+        self.notify.assert_not_called()
 
     def test_g14_newest_of_several_clones_wins(self):
         self.clone("a", "18.1.0")

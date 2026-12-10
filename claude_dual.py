@@ -107,6 +107,8 @@ MSG = {
     "copy_changed": ("Claude.app changed while it was copied (it may be updating)",
                      "复制期间 Claude.app 变了（可能正在更新）"),
     "icon_not_set": ("the icon was not set: {app}", "图标没有设上：{app}"),
+    "icon_failed": ("osascript could not set the icon (exit code {code}): {err}",
+                    "osascript 设图标失败（退出码 {code}）：{err}"),
     "clone_failed": ("could not prepare the Claude copy with the \"B\" icon; opening Claude B from the "
                      "original app this time (same icon as A): {e!r}",
                      "没能准备带「B」图标的 Claude，这次用原版打开 Claude B（图标和 A 一样）：{e!r}"),
@@ -614,8 +616,12 @@ def has_icon(app):
 def set_icon(app):
     """The "B" badge on B's copy (Finder custom icon; the signed contents stay untouched)."""
     icns = os.path.join(app, "Contents", "Resources", "electron.icns")
-    subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", ICON_JS, icns, "B", "2B6CB0",
-                    os.path.join(CLONES, "icon-b.png"), app], check=True, capture_output=True, timeout=60)
+    try:
+        subprocess.run(["/usr/bin/osascript", "-l", "JavaScript", ICON_JS, icns, "B", "2B6CB0",
+                        os.path.join(CLONES, "icon-b.png"), app], check=True, capture_output=True, timeout=60)
+    except subprocess.CalledProcessError as e:  # keep osascript's message: the repr alone hides the cause
+        err = (e.stderr or b"").decode("utf-8", "replace").strip()[-300:]
+        raise RuntimeError(t("icon_failed", code=e.returncode, err=err)) from e
     if not has_icon(app):
         raise RuntimeError(t("icon_not_set", app=app))
 
@@ -626,8 +632,9 @@ def in_use(path, lines):
 
 def ensure_b_app(cs):
     """The Claude.app to open B from: B's own copy with the "B" icon. Call only while B does not
-    run. A copy that has run is never modified or replaced (macOS may protect it); a new Claude
-    version gets a new copy in a new folder. On any failure: notify and use BUNDLE."""
+    run. An existing copy is never modified (once it has run, macOS protects it); a new Claude
+    version, or a same-version copy without the icon (B's updater replaced it in place), gets a
+    new copy in a new folder. On any failure: notify and use BUNDLE."""
     try:
         want = bundle_version(BUNDLE)
         if want is None:
@@ -635,16 +642,19 @@ def ensure_b_app(cs):
         os.makedirs(CLONES, exist_ok=True)
         have = sorted(((v, os.path.join(CLONES, n, "Claude.app")) for n in os.listdir(CLONES)
                        if not n.endswith(".partial")  # an unfinished copy from a failed run
-                       for v in [bundle_version(os.path.join(CLONES, n, "Claude.app"))] if v), reverse=True)
-        if have and have[0][0] >= want:  # newest copy; B may have updated it itself: never downgrade
-            app = have[0][1]
-            if not has_icon(app):
-                set_icon(app)
-            return app
+                       for v in [bundle_version(os.path.join(CLONES, n, "Claude.app"))] if v),
+                      key=lambda c: (c[0], has_icon(c[1])), reverse=True)  # same version: the one with the icon
+        # Never modify an existing copy. A copy without the icon was updated in place by B's own updater
+        # (ShipIt replaces the bundle and drops the icon) and has run, so macOS App Management refuses
+        # to let this process change it (setIcon -2700). Same version: build a fresh copy below.
+        if have and (have[0][0] > want or (have[0][0] == want and has_icon(have[0][1]))):
+            return have[0][1]  # with the icon, or newer than BUNDLE (never downgrade: opened as it is)
         name = ".".join(map(str, want))
         dest = os.path.join(CLONES, name if not os.path.exists(os.path.join(CLONES, name)) else f"{name}-{int(time.time())}")
         tmp = dest + ".partial"  # not *.app: LaunchServices ignores it until it is complete
-        shutil.rmtree(tmp, ignore_errors=True)
+        for n in os.listdir(CLONES):  # leftovers of failed runs (each try may get a new name)
+            if n.endswith(".partial"):
+                shutil.rmtree(os.path.join(CLONES, n), ignore_errors=True)
         os.makedirs(tmp)
         app = os.path.join(tmp, "Claude.app")
         subprocess.run(["/bin/cp", "-c", "-R", BUNDLE, app], check=True, capture_output=True, timeout=300)
